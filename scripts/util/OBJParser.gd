@@ -19,13 +19,20 @@ const debug: bool = false
 # Create mesh from obj and mtl paths
 static func load_obj(obj_path: String, mtl_path: String = "") -> Mesh:
 	var obj_str: String = _read_file_str(obj_path)
+	if (obj_str.is_empty()):
+		return null
+
 	if (mtl_path == ""):
 		var mtl_filename: String = _get_mtl_filename(obj_str)
 		mtl_path = "%s/%s" % [obj_path.get_base_dir(), mtl_filename]
+
 	var mats: Dictionary = {}
-	if (mtl_path != ""):
-		mats = _create_mtl(_read_file_str(mtl_path), _get_mtl_tex(mtl_path))
-	if (obj_str.is_empty()): return null
+	if (mtl_path != "" and not mtl_path.is_empty()):
+		var resolved_mtl_path: String = mtl_path
+		if not FileAccess.file_exists(resolved_mtl_path):
+			resolved_mtl_path = "%s/%s" % [obj_path.get_base_dir(), mtl_path.get_file()]
+		if FileAccess.file_exists(resolved_mtl_path):
+			mats = _create_mtl(_read_file_str(resolved_mtl_path), _get_mtl_tex(resolved_mtl_path))
 	return _create_obj(obj_str, mats)
 
 # Create mesh from obj, materials. Materials should be { "matname": data }
@@ -52,7 +59,9 @@ static func _get_mtl_tex(mtl_path: String) -> Dictionary:
 	var file_paths: Array[String] = _get_mtl_tex_paths(mtl_path)
 	var textures: Dictionary = {}
 	for k in file_paths:
-		textures[k] = _get_image(mtl_path, k).save_png_to_buffer()
+		var image: Image = _get_image(mtl_path, k)
+		if image != null and not image.is_empty():
+			textures[k] = image.save_png_to_buffer()
 	return textures
 
 # Get textures paths from mtl path
@@ -64,10 +73,16 @@ static func _get_mtl_tex_paths(mtl_path: String) -> Array[String]:
 	var paths: Array[String] = []
 	var lines: PackedStringArray = file.get_as_text().split("\n", false)
 	for line in lines:
-		var parts: PackedStringArray = line.split(" ", false, 1)
-		if (["map_Kd", "map_Ks", "map_Ka"].has(parts[0])):
-			if (!paths.has(parts[1])):
-				paths.push_back(parts[1])
+		var trimmed: String = line.strip_edges()
+		if trimmed.is_empty() or trimmed.begins_with("#"):
+			continue
+		var parts: PackedStringArray = trimmed.split(" ", false, 1)
+		var key: String = parts[0].strip_edges()
+		if (["map_Kd", "map_Ks", "map_Ka"].has(key)):
+			var value: String = parts[1].strip_edges() if parts.size() > 1 else ""
+			var texture_path: String = value.split(" ", false, 1)[0]
+			if (!texture_path.is_empty() and !paths.has(texture_path)):
+				paths.push_back(texture_path)
 	return paths
 
 static func _get_mtl_filename(obj: String) -> String:
@@ -85,30 +100,36 @@ static func _create_mtl(obj: String, textures: Dictionary) -> Dictionary:
 
 	var lines: PackedStringArray = obj.split("\n", false)
 	for line in lines:
-		var parts: PackedStringArray = line.split(" ", false)
-		match parts[0]:
-			"#":
-				# Comment
-				pass
+		var trimmed: String = line.strip_edges()
+		if trimmed.is_empty() or trimmed.begins_with("#"):
+			continue
+		var parts: PackedStringArray = trimmed.split(" ", false)
+		var key: String = parts[0].strip_edges()
+		match key:
 			"newmtl":
-				# Create a new material
-				if debug:
-					prints("Adding new material", parts[1])
-				currentMat = StandardMaterial3D.new()
-				mats[parts[1]] = currentMat
+				if parts.size() > 1:
+					if debug:
+						prints("Adding new material", parts[1])
+					currentMat = StandardMaterial3D.new()
+					mats[parts[1].strip_edges()] = currentMat
 			"Ka":
-				# Ambient color
-				#currentMat.albedo_color = Color(float(parts[1]), float(parts[2]), float(parts[3]))
-				pass
+				if currentMat != null and parts.size() >= 4:
+					currentMat.ambient_color = Color(parts[1].to_float(), parts[2].to_float(), parts[3].to_float())
 			"Kd":
-				# Diffuse color
-				currentMat.albedo_color = Color(parts[1].to_float(), parts[2].to_float(), parts[3].to_float())
-				if debug:
-					prints("Setting material color", str(currentMat.albedo_color))
-				pass
+				if currentMat != null and parts.size() >= 4:
+					currentMat.albedo_color = Color(parts[1].to_float(), parts[2].to_float(), parts[3].to_float())
+					if debug:
+						prints("Setting material color", str(currentMat.albedo_color))
+			"Ks":
+				if currentMat != null and parts.size() >= 4:
+					currentMat.specular_color = Color(parts[1].to_float(), parts[2].to_float(), parts[3].to_float())
+			"d":
+				if currentMat != null and parts.size() > 1:
+					currentMat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA if parts[1].to_float() < 1.0 else BaseMaterial3D.TRANSPARENCY_DISABLED
+					currentMat.albedo_color.a = parts[1].to_float()
 			_:
-				if parts[0] in ["map_Kd","map_Ks","map_Ka"]:
-					var path: String = line.split(" ", false,1)[1]
+				if currentMat != null and key in ["map_Kd","map_Ks","map_Ka"]:
+					var path: String = trimmed.split(" ", false, 1)[1].split(" ", false, 1)[0]
 					if textures.has(path):
 						currentMat.albedo_texture = _create_texture(textures[path])
 	return mats
@@ -126,8 +147,12 @@ static func _get_image(mtl_filepath: String, tex_filename: String) -> Image:
 	if debug:
 		prints("Debug: texture file path:", tex_filepath, "of type", file_type)
 	
+	if not FileAccess.file_exists(tex_filepath):
+		return null
 	var img: Image = Image.new()
-	img.load(tex_filepath)
+	var err: Error = img.load(tex_filepath)
+	if err != OK:
+		return null
 	return img
 
 static func _create_texture(data: PackedByteArray) -> ImageTexture:
